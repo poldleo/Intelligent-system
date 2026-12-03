@@ -132,13 +132,30 @@ static int time_prefix(wchar_t *text,int *minute) {
     *minute=(int)(60*h+m);
     memmove(text,end,(wcslen(end)+1)*sizeof(*text));trim(text);return 1;
 }
+static BOOL draft,ready;
+static BOOL pending(void){return !sqlite3_get_autocommit(db);}
+static BOOL begin_changes(void){
+    if(pending() || sqlite3_exec(db,"BEGIN",NULL,NULL,NULL)==SQLITE_OK)return TRUE;
+    feedback(L"변경을 시작하지 못했습니다.");return FALSE;
+}
+static BOOL flush_changes(void){
+    if(!pending() || sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)==SQLITE_OK)return TRUE;
+    feedback(L"저장하지 못했습니다. 다시 시도하세요.");return FALSE;
+}
+static void remember_day(const wchar_t *day){
+    sqlite3_stmt *s=NULL;
+    if(sqlite3_prepare_v2(db,"INSERT OR REPLACE INTO view_settings VALUES(1,?)",-1,&s,NULL)==SQLITE_OK){
+        sqlite3_bind_text16(s,1,day,-1,SQLITE_TRANSIENT);sqlite3_step(s);
+    }
+    sqlite3_finalize(s);
+}
 static void toggle(void) {
     int id=selection_id(); if(!id){feedback(L"완료 상태를 바꿀 항목을 선택하세요.");return;}
     wchar_t day[16]; iso(selected(),day); sqlite3_stmt *s=agenda(day); Item r;
     int found=0;
     while(read_item(s,&r)) if(r.id==id){found=1;break;}
     sqlite3_finalize(s);
-    if(!found)return;
+    if(!found || !begin_changes())return;
     if(!record_state(id,day,!r.done,r.alerted)) feedback(L"저장하지 못했습니다.");
     else feedback(r.done?L"선택한 날짜의 완료를 취소했습니다.":L"선택한 날짜의 항목을 완료했습니다.");
     refresh();
@@ -148,20 +165,21 @@ static void remove_item(void) {
     if(!id){feedback(L"삭제할 항목을 선택하세요.");return;}
     if(MessageBox(mainwin,L"이 항목을 삭제할까요? 반복 항목은 모든 날짜에서 삭제됩니다.",
         L"일정 삭제",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES)return;
+    if(!begin_changes())return;
     char query[200];
-    sprintf_s(query,sizeof(query),"BEGIN;DELETE FROM states WHERE id=%d;DELETE FROM events WHERE id=%d;COMMIT;",id,id);
+    sprintf_s(query,sizeof(query),"SAVEPOINT deletion;DELETE FROM states WHERE id=%d;DELETE FROM events WHERE id=%d;RELEASE deletion;",id,id);
     if(sqlite3_exec(db,query,NULL,NULL,NULL)!=SQLITE_OK){
-        sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);feedback(L"삭제하지 못했습니다.");
+        sqlite3_exec(db,"ROLLBACK TO deletion; RELEASE deletion",NULL,NULL,NULL);feedback(L"삭제하지 못했습니다.");
     } else feedback(L"항목을 삭제했습니다.");
     refresh();
 }
-static void save(void) {
+static BOOL save(void) {
     wchar_t title[161],day[16]; GetWindowText(edit,title,161); trim(title);
     SYSTEMTIME t={0},clock={0}; DateTime_GetSystemtime(datefield,&t); relative_day(title,&t); iso(t,day);
     int minute=DateTime_GetSystemtime(timebox,&clock)==GDT_VALID?clock.wHour*60+clock.wMinute:-1;
-    if(!time_prefix(title,&minute)){feedback(L"입력한 시각의 시와 분을 확인하세요.");return;}
+    if(!time_prefix(title,&minute)){feedback(L"입력한 시각의 시와 분을 확인하세요.");return FALSE;}
     int complete=completed_phrase(title);
-    if(!*title){feedback(L"일정 또는 할 일의 이름을 입력하세요.");return;}
+    if(!*title){feedback(L"일정 또는 할 일의 이름을 입력하세요.");return FALSE;}
     int repeat=SendMessage(weekly,BM_GETCHECK,0,0)==BST_CHECKED;
     int task=(int)SendMessage(kind,CB_GETCURSEL,0,0);
     int matches=0, duplicate=0; Item r,match={0};
@@ -172,17 +190,19 @@ static void save(void) {
     }
     sqlite3_finalize(s);
     MonthCal_SetCurSel(cal,&t);
+    BOOL accepted=FALSE;
     const wchar_t *msg;
     if(complete && matches>1) msg=L"같은 이름이 여러 개입니다. 목록에서 항목을 선택해 완료하세요.";
     else if(complete && !matches) msg=L"이 날짜에 같은 이름의 항목이 없습니다. 이름과 날짜를 확인하세요.";
     else if(complete && match.done) msg=L"이미 완료한 항목입니다.";
-    else if(complete) msg=record_state(match.id,day,1,match.alerted)?L"이 날짜의 항목을 완료했습니다.":L"저장하지 못했습니다.";
+    else if(complete) msg=(accepted=record_state(match.id,day,1,match.alerted))?L"이 날짜의 항목을 완료했습니다.":L"저장하지 못했습니다.";
     else if(duplicate) msg=L"선택한 날짜와 시간에 이미 입력한 항목입니다.";
     else if(add_item(day,title,minute,repeat,task)) {
         msg=repeat?L"등록했습니다. 매주 같은 요일과 시간에 표시됩니다.":L"등록했습니다.";
-        SetWindowText(edit,L""); page(0);
+        accepted=TRUE;
     } else msg=L"저장하지 못했습니다.";
-    refresh(); feedback(msg);
+    if(accepted){remember_day(day);if(!flush_changes())return FALSE;SetWindowText(edit,L"");draft=FALSE;page(0);}
+    refresh(); feedback(msg);return accepted;
 }
 static void reminders(void) {
     if(busy || demo) return;
@@ -239,6 +259,7 @@ static void build(void) {
     SendMessage(kind,CB_ADDSTRING,0,(LPARAM)L"일정");SendMessage(kind,CB_ADDSTRING,0,(LPARAM)L"할 일");SendMessage(kind,CB_SETCURSEL,0,0);
     weekly=control(L"BUTTON",L"매주 같은 요일에 반복",BS_AUTOCHECKBOX|WS_TABSTOP,REPEAT,454,422,318,40,normal);
     control(L"BUTTON",L"일정 저장",BS_OWNERDRAW|WS_TABSTOP,SAVE,607,510,165,44,strong);
+    group=0;control(L"BUTTON",L"변경 저장",BS_OWNERDRAW|WS_TABSTOP,89,450,515,146,36,normal);
     group=2;status=caption(L"",32,596,790,32,normal);
     page(0);
     SYSTEMTIME t; GetLocalTime(&t); iso(t,lastday);
@@ -246,6 +267,12 @@ static void build(void) {
         add_item(lastday,L"자료구조 수업",600,1,0); add_item(lastday,L"팀 프로젝트 회의",840,0,0);
         add_item(lastday,L"실습 보고서 제출",1020,0,1); record_state(3,lastday,1,0);
     }
+    sqlite3_exec(db,"CREATE TABLE IF NOT EXISTS view_settings(id INTEGER PRIMARY KEY,day TEXT)",NULL,NULL,NULL);
+    sqlite3_stmt *pref=NULL;
+    if(sqlite3_prepare_v2(db,"SELECT day FROM view_settings WHERE id=1",-1,&pref,NULL)==SQLITE_OK && sqlite3_step(pref)==SQLITE_ROW){
+        int y,m,d;if(sscanf_s((const char*)sqlite3_column_text(pref,0),"%d-%d-%d",&y,&m,&d)==3){SYSTEMTIME last={0};last.wYear=y;last.wMonth=m;last.wDay=d;MonthCal_SetCurSel(cal,&last);}
+    }
+    sqlite3_finalize(pref);ready=TRUE;
     refresh(); SetTimer(mainwin,1,5000,NULL);
 }
 static void page(int n){
@@ -274,9 +301,22 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     case WM_CREATE: mainwin=h; build(); return 0;
     case WM_CTLCOLORSTATIC: SetTextColor((HDC)w,ink);SetBkColor((HDC)w,paper);return (LRESULT)paperbrush;
     case WM_DRAWITEM:draw_button((DRAWITEMSTRUCT*)l);return TRUE;
+    case WM_CLOSE:
+        if(draft || pending()){
+            int answer=MessageBox(h,L"수정된 일정이 있습니다. 저장하시겠습니까?",L"하루비서 · 저장 확인",MB_YESNOCANCEL|MB_ICONQUESTION);
+            if(answer==IDCANCEL)return 0;
+            if(answer==IDYES){
+                if(draft){page(1);if(!save())return 0;}
+                else if(!flush_changes())return 0;
+            }
+            if(answer==IDNO && pending())sqlite3_exec(db,"ROLLBACK",NULL,NULL,NULL);
+        }
+        DestroyWindow(h);return 0;
     case WM_COMMAND:
+        if(ready && ((LOWORD(w)==TITLE && HIWORD(w)==EN_CHANGE) || (LOWORD(w)==KIND && HIWORD(w)==CBN_SELCHANGE) || LOWORD(w)==REPEAT))draft=TRUE;
         if(LOWORD(w)>=100 && LOWORD(w)<142){int day=LOWORD(w)-99-offset;if(day>=1&&day<=limit){SYSTEMTIME t=selected();t.wDay=day;MonthCal_SetCurSel(cal,&t);refresh();}return 0;}
         switch(LOWORD(w)){
+        case 89:if(draft){page(1);save();}else if(flush_changes())feedback(L"변경 사항을 저장했습니다.");break;
         case 80:page(0);break;
         case 81:page(1);break;
         case 82:case 83:{SYSTEMTIME t=selected();int m=t.wMonth+(LOWORD(w)==82?-1:1);if(m==0){m=12;t.wYear--;}if(m==13){m=1;t.wYear++;}t.wMonth=m;t.wDay=1;MonthCal_SetCurSel(cal,&t);refresh();break;}
@@ -286,6 +326,7 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         case REMOVE:remove_item();break;
         }return 0;
     case WM_NOTIFY:
+        if(ready && (((NMHDR*)l)->hwndFrom==datefield || ((NMHDR*)l)->hwndFrom==timebox) && ((NMHDR*)l)->code==DTN_DATETIMECHANGE)draft=TRUE;
         if(((NMHDR*)l)->idFrom==ID_CALENDAR && ((NMHDR*)l)->code==MCN_GETDAYSTATE){
             NMDAYSTATE *req=(NMDAYSTATE*)l;marked_days(req->stStart,req->cDayState,req->prgDayState);return 0;
         }
